@@ -118,7 +118,15 @@
 +        ConsoleOutput.print('Isolated ShakeTune analysis completed: ' + str(self.graph_creator.output))
 --- upstream/shaketune/shaketune.py
 +++ adapted/shaketune/shaketune.py
-@@ -20,10 +20,10 @@
+@@ -9,6 +9,7 @@
+ 
+ 
+ import importlib
++import importlib.util  # Явный импорт: не полагаться на побочные импорты анализа.
+ import os
+ from pathlib import Path
+ from typing import Callable
+@@ -20,10 +21,10 @@
      create_vibrations_profile,
      excitate_axis_at_freq,
  )
@@ -131,7 +139,7 @@
  
  DEFAULT_FOLDER = '~/printer_data/config/ShakeTune_results'
  DEFAULT_NUMBER_OF_RESULTS = 10
-@@ -156,6 +156,13 @@
+@@ -156,6 +157,13 @@
      # ------------------------------------------------------------------------------------------
  
      def _cmd_helper(self, gcmd, graph_type: str, cmd_function: Callable) -> None:

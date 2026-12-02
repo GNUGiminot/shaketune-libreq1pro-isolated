@@ -22,6 +22,9 @@ from shaketune.isolated_bridge import GraphCreatorFactory,ShakeTuneProcess
 print('host isolation OK')
 """
   p=subprocess.run([sys.executable,'-c',code,str(ROOT)],capture_output=True,text=True);self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+ def test_clean_constructor_without_site_import_side_effects(self):
+  code = "import sys,types;sys.path.insert(0,sys.argv[1]);extras=types.ModuleType('extras');extras.__path__=[];sys.modules['extras']=extras;from shaketune.shaketune import ShakeTune;from types import SimpleNamespace as N;printer=N(register_event_handler=lambda *a:None,lookup_object=lambda name:N(respond_info=lambda msg:None));config=N(get_printer=lambda:printer);ShakeTune._initialize_config=lambda self,c:(None,600,False);ShakeTune._register_commands=lambda self:None;st=ShakeTune(config);assert st.IN_DANGER is False"
+  p=subprocess.run([sys.executable,'-S','-c',code,str(ROOT)],capture_output=True,text=True);self.assertEqual(p.returncode,0,p.stdout+p.stderr)
  def test_configuration_motor_and_test_params_roundtrip(self):
   from shaketune.isolated_bridge import encode
   from shaketune.helpers.motors_config_parser import Motor

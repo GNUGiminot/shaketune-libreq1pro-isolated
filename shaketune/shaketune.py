@@ -9,6 +9,7 @@
 
 
 import importlib
+import importlib.util  # Явный импорт: не полагаться на побочные импорты анализа.
 import os
 from pathlib import Path
 from typing import Callable
