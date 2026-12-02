@@ -36,15 +36,18 @@ def decode(v):
 
 
 def writer(path):
-    from zstandard import ZstdCompressor, FLUSH_FRAME
+    from zstandard import ZstdCompressor
+    from shaketune.helpers.measurement_data import validate_measurement
     with open(path, 'wb') as f:
         with ZstdCompressor(level=11).stream_writer(f, closefd=False) as compressed:
             for line in sys.stdin.buffer:
-                json.loads(line)  # validate each complete measurement before storage
+                validate_measurement(json.loads(line))
                 compressed.write(line)
-            compressed.flush(FLUSH_FRAME)
         f.flush()
         os.fsync(f.fileno())
+
+
+from shaketune.helpers.measurement_data import load_measurement_files
 
 
 def analyze(request):
@@ -65,12 +68,7 @@ def analyze(request):
     creator.define_output_target(Path(data['output']))
     measurements = MeasurementsManager(conf.chunk_size)
     files = [Path(p) for p in data['files']]
-    if files[0].suffix == '.stdata':
-        measurements.load_from_stdata(files[0])
-    else:
-        measurements.load_from_csvs(files)
-    if not measurements.get_measurements():
-        raise ValueError('No valid measurements')
+    load_measurement_files(measurements, files)
     creator.create_graph(measurements)
     output = Path(data['output']).with_suffix('.png')
     if not output.is_file() or not output.stat().st_size:

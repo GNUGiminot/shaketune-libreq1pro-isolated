@@ -22,6 +22,8 @@ from typing import List, Optional, Tuple, TypedDict
 
 
 from ..helpers.console_output import ConsoleOutput
+from ..isolated_runtime import analysis_python, analysis_environment
+from .measurement_data import validate_measurement, verify_stdata_frames
 
 Sample = Tuple[float, float, float, float]
 SamplesList = List[Sample]
@@ -62,12 +64,13 @@ class MeasurementsManager:
 
     # Dedicated writer process: opens the output file in binary write mode and wraps it with a Zstandard compressor
     # stream. It then continuously reads measurement objects from the queue and writes each as a JSON line
-    def _writer_loop(self, output_file, write_queue, is_writing):
+    @staticmethod
+    def _writer_loop(output_file, write_queue, is_writing, python):
         # Only stdlib lives in this writer relay; compression runs in .venv.
         import subprocess
         project = Path(__file__).resolve().parents[2]
-        proc = subprocess.Popen([str(project/'.venv/bin/python'), str(project/'isolated_worker.py'),
-                                 '--writer', str(output_file)], stdin=subprocess.PIPE)
+        proc = subprocess.Popen([str(python), str(project/'isolated_worker.py'),
+                                 '--writer', str(output_file)], stdin=subprocess.PIPE, env=analysis_environment())
         try:
             while True:
                 meas = write_queue.get()
@@ -75,7 +78,7 @@ class MeasurementsManager:
                     break
                 with is_writing.get_lock():
                     is_writing.value = True
-                proc.stdin.write((json.dumps(meas) + chr(10)).encode('utf-8'))
+                proc.stdin.write((json.dumps(meas, allow_nan=False) + chr(10)).encode('utf-8'))
                 proc.stdin.flush()
                 with is_writing.get_lock():
                     is_writing.value = False
@@ -105,7 +108,8 @@ class MeasurementsManager:
         if self._writer_process is None:
             self._writer_process = Process(
                 target=self._writer_loop,
-                args=(self._temp_file, self._writer_queue, self._is_writing),
+                args=(self._temp_file, self._writer_queue, self._is_writing,
+                      analysis_python(Path(__file__).resolve().parents[2])),
                 daemon=False,
             )
             self._writer_process.start()
@@ -173,29 +177,35 @@ class MeasurementsManager:
                 break
             eventtime = self._k_reactor.pause(eventtime + 0.05)
         if not complete:
+            # Stop only the writer relay; closing its pipe lets the compressor finish.
+            self._writer_process.terminate()
+            self._writer_process.join(timeout=5)
             raise TimeoutError(
                 'Shake&Tune was unable to finish and close the .stdata writing process before the '
                 f'timeout of {timeout} seconds. This might be due to a slow, busy or full SD card.'
             )
 
-        if self._writer_process.exitcode not in (0, None):
+        self._writer_process.join(timeout=0)
+        if self._writer_process.exitcode != 0:
             raise RuntimeError("Measurement writer failed; temporary raw data retained")
+        # One atomic replace: never remove an existing recording beforehand.
+        # On failure the previous final file and the new temporary file survive.
         try:
-            if self._final_file.exists():
-                self._final_file.unlink()
-            self._temp_file.rename(self._final_file)
-        except Exception as e:
-            ConsoleOutput.print(f'Shake&Tune was unable to create the final data file ({self._final_file}): {e}')
+            os.replace(self._temp_file, self._final_file)
+        except OSError as err:
+            raise RuntimeError(f'Unable to publish STDATA; raw data retained at {self._temp_file}') from err
 
     # Return all the measurements from memory. Measurements flushed to disk are available via load_from_stdata()
     def get_measurements(self) -> List[Measurement]:
         return self.measurements
 
     # Load all the measurements from the .stdata file
-    def load_from_stdata(self, filename: Path) -> List[Measurement]:
+    def load_from_stdata(self, filename: Path, strict: bool = False) -> List[Measurement]:
         from zstandard import ZstdDecompressor  # isolated analysis only
         measurements = []
         try:
+            if strict:
+                verify_stdata_frames(filename)
             with open(filename, 'rb') as f:
                 dctx = ZstdDecompressor()
                 with dctx.stream_reader(f) as decompressor:
@@ -203,9 +213,14 @@ class MeasurementsManager:
                     for line in text_stream:
                         if line.strip():
                             meas = json.loads(line)
+                            if strict:
+                                validate_measurement(meas)
                             measurements.append(meas)
             self.measurements = measurements
         except Exception as e:
+            self.measurements = []
+            if strict:
+                raise ValueError(f'Invalid STDATA file: {filename}: {e}') from e
             ConsoleOutput.print(f'Warning: unable to load measurements from {filename}: {e}')
             self.measurements = []
         return self.measurements
@@ -235,7 +250,7 @@ class MeasurementsManager:
                     if not header:
                         ConsoleOutput.print(
                             f"Warning: file {logname} doesn't seem to be a Klipper raw accelerometer data file. "
-                            f"Expected '#time,accel_x,accel_y,accel_z', but got '{header.strip()}'. "
+                            f"Expected '#time,accel_x,accel_y,accel_z', but got '{header!r}'. "
                             'This file will be ignored by Shake&Tune!'
                         )
                         continue
@@ -266,11 +281,9 @@ class MeasurementsManager:
         return self.measurements
 
     def __del__(self):
-        try:
-            if self._temp_file.exists():
-                self._temp_file.unlink()
-        except Exception:
-            pass  # Ignore errors during cleanup
+        # Failed recordings are diagnostic/recovery data, never implicit garbage.
+        # In particular, keep the temporary file if publication or compression failed.
+        pass
 
 
 class Accelerometer:

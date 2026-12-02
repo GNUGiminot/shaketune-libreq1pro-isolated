@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 from .shaketune_config import ShakeTuneConfig
+from .isolated_runtime import analysis_python, analysis_environment
 from .helpers.console_output import ConsoleOutput
 
 
@@ -71,12 +72,14 @@ class ShakeTuneProcess:
     def run(self, filenames):
         if self._process is not None and self._process.poll() is None:
             raise RuntimeError('ShakeTune analysis is already running')
-        files = [filenames] if isinstance(filenames, Path) else filenames
+        files = [filenames] if isinstance(filenames, (str, Path)) else list(filenames)
         files = [Path(f) if Path(f).suffix in ('.csv', '.stdata') else Path(f).with_suffix('.stdata') for f in files]
         if not files or not all(f.is_file() for f in files):
             raise FileNotFoundError('Missing completed measurements')
         if self.graph_creator.output is None:
             raise ValueError('Missing output target')
+        project = Path(__file__).resolve().parents[1]
+        python = analysis_python(project)
         jobs = self._config.get_results_folder() / '_isolated_jobs'
         jobs.mkdir(parents=True, exist_ok=True)
         token = time.strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:8]
@@ -87,29 +90,30 @@ class ShakeTuneProcess:
         with open(self._request, 'x', encoding='utf-8') as f:
             os.chmod(self._request, 0o600)
             json.dump(payload, f, allow_nan=False)
-        project = Path(__file__).resolve().parents[1]
-        python = project / '.venv/bin/python'
-        if not python.is_file():
-            raise FileNotFoundError('Isolated Python missing; run offline install.sh')
         self._log = open(jobs / (token + '.log'), 'wb')
-        env = dict(os.environ, PYTHONNOUSERSITE='1', MPLBACKEND='Agg')
-        env.pop('PYTHONPATH', None)
-        self._process = subprocess.Popen([str(python), str(project/'isolated_worker.py'), str(self._request)],
-            cwd=project, env=env, stdout=self._log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            self._process = subprocess.Popen([str(python), str(project/'isolated_worker.py'), str(self._request)],
+                cwd=project, env=analysis_environment(), stdout=self._log, stderr=subprocess.STDOUT, start_new_session=True)
+        except Exception:
+            self._log.close()
+            self._process = None
+            raise
 
     def wait_for_completion(self):
         if self._process is None:
             return
-        end = self._reactor.monotonic() + self._timeout
-        while self._process.poll() is None:
-            if self._reactor.monotonic() >= end:
+        try:
+            end = self._reactor.monotonic() + self._timeout
+            while self._process.poll() is None:
+                if self._reactor.monotonic() >= end:
+                    raise TimeoutError('Only isolated ShakeTune worker stopped: timeout; Klipper remains running')
+                self._reactor.pause(self._reactor.monotonic() + .05)
+            code = self._process.returncode
+            if code:
+                raise RuntimeError('Isolated ShakeTune failed (exit %d); see %s' % (code, self._request.with_suffix('.log')))
+            ConsoleOutput.print('Isolated ShakeTune analysis completed: ' + str(self.graph_creator.output))
+        finally:
+            if self._process.poll() is None:
                 self._process.kill()
                 self._process.wait(timeout=5)
-                self._log.close()
-                raise TimeoutError('Only isolated ShakeTune worker stopped: timeout; Klipper remains running')
-            self._reactor.pause(self._reactor.monotonic() + .05)
-        code = self._process.returncode
-        self._log.close()
-        if code:
-            raise RuntimeError('Isolated ShakeTune failed (exit %d); see %s' % (code, self._request.with_suffix('.log')))
-        ConsoleOutput.print('Isolated ShakeTune analysis completed: ' + str(self.graph_creator.output))
+            self._log.close()

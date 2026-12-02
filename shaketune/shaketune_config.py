@@ -58,4 +58,4 @@ class ShakeTuneConfig:
 
     @staticmethod
     def get_git_version() -> str:
-        return '354ee4b-isolated-libreq1pro'
+        return '354ee4b-isolated-libreq1pro-0.2.0'

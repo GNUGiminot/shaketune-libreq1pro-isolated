@@ -28,3 +28,4 @@ a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427  linux-x86_64-c
 4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274  linux-x86_64-cp312-validation/six-1.17.0-py2.py3-none-any.whl
 b30115f0def7d7531d22a0fb6502488d879e75b260a9db4d0819cfb25403af5e  linux-x86_64-cp312-validation/smmap-5.0.2-py3-none-any.whl
 72c68dda124a1a138340fb62fa21b9bf4848437d9ca60bd35db36f2d3345f373  linux-x86_64-cp312-validation/zstandard-0.23.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+6d67a2b4e7f14d8b31b8b52648866fa717f45a1eb70e83002f4331d07e953717  bootstrap/pip-25.2-py3-none-any.whl

@@ -2,3 +2,6 @@
 *.sh text eol=lf
 *.cfg text eol=lf
 *.md text eol=lf
+isolation.patch text eol=lf whitespace=-blank-at-eol
+offline/SHA256SUMS text eol=lf
+.gitignore text eol=lf

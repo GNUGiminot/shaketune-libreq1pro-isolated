@@ -1,6 +1,324 @@
---- upstream/shaketune/isolated_bridge.py
-+++ adapted/shaketune/isolated_bridge.py
-@@ -0,0 +1,115 @@
+--- a/shaketune/cli.py
++++ b/shaketune/cli.py
+@@ -6,6 +6,7 @@
+ 
+ from .graph_creators.graph_creator_factory import GraphCreatorFactory
+ from .helpers.accelerometer import MeasurementsManager
++from .helpers.measurement_data import load_measurement_files
+ from .shaketune_config import ShakeTuneConfig
+ 
+ 
+@@ -158,12 +159,7 @@
+     # Load measurements
+     measurements_manager = MeasurementsManager(10)
+     args.files = [Path(f) for f in args.files]
+-    if args.files[0].suffix == '.csv':
+-        measurements_manager.load_from_csvs(args.files)
+-    elif args.files[0].suffix == '.stdata':
+-        measurements_manager.load_from_stdata(args.files[0])
+-    else:
+-        raise ValueError('Only .stdata or legacy Klipper raw accelerometer CSV files are supported!')
++    load_measurement_files(measurements_manager, args.files)
+ 
+     # Create graph
+     graph_creator.create_graph(measurements_manager)
+--- a/shaketune/graph_creators/graph_creator.py
++++ b/shaketune/graph_creators/graph_creator.py
+@@ -8,6 +8,8 @@
+ 
+ 
+ import abc
++import os
++import uuid
+ from pathlib import Path
+ from typing import Optional, Type
+ 
+@@ -70,7 +72,17 @@
+                 'Output target not defined. Please call define_output_target() before trying to save the figure!'
+             )
+ 
+-        fig.savefig(f'{self._output_target.with_suffix(".png")}', dpi=self._config.dpi)
++        # Do not destroy an existing graph or delete raw data on a failed render.
++        output = self._output_target.with_suffix('.png')
++        temporary = output.with_name(output.name + '.' + uuid.uuid4().hex + '.tmp')
++        try:
++            fig.savefig(str(temporary), format='png', dpi=self._config.dpi)
++            with temporary.open('r+b') as stream:
++                os.fsync(stream.fileno())
++            os.replace(temporary, output)
++        except Exception:
++            temporary.unlink(missing_ok=True)
++            raise
+         if not self._config.keep_raw_data:
+             self._output_target.with_suffix('.stdata').unlink(missing_ok=True)
+ 
+--- a/shaketune/helpers/accelerometer.py
++++ b/shaketune/helpers/accelerometer.py
+@@ -20,10 +20,10 @@
+ from pathlib import Path
+ from typing import List, Optional, Tuple, TypedDict
+ 
+-import numpy as np
+-from zstandard import FLUSH_FRAME, ZstdCompressor, ZstdDecompressor
+ 
+ from ..helpers.console_output import ConsoleOutput
++from ..isolated_runtime import analysis_python, analysis_environment
++from .measurement_data import validate_measurement, verify_stdata_frames
+ 
+ Sample = Tuple[float, float, float, float]
+ SamplesList = List[Sample]
+@@ -64,24 +64,32 @@
+ 
+     # Dedicated writer process: opens the output file in binary write mode and wraps it with a Zstandard compressor
+     # stream. It then continuously reads measurement objects from the queue and writes each as a JSON line
+-    def _writer_loop(self, output_file: Path, write_queue: Queue, is_writing: Value):
+-        try:
+-            with open(output_file, 'wb') as f:
+-                cctx = ZstdCompressor(level=COMPRESSION_LEVEL)
+-                with cctx.stream_writer(f) as compressor:
+-                    while True:
+-                        meas = write_queue.get()
+-                        if meas == STOP_SENTINEL:
+-                            break
+-                        with is_writing.get_lock():
+-                            is_writing.value = True
+-                        line = (json.dumps(meas) + '\n').encode('utf-8')
+-                        compressor.write(line)
+-                        with is_writing.get_lock():
+-                            is_writing.value = False
+-                    compressor.flush(FLUSH_FRAME)
+-        except Exception as e:
+-            ConsoleOutput.print(f'Error writing to file {output_file}: {e}')
++    @staticmethod
++    def _writer_loop(output_file, write_queue, is_writing, python):
++        # Only stdlib lives in this writer relay; compression runs in .venv.
++        import subprocess
++        project = Path(__file__).resolve().parents[2]
++        proc = subprocess.Popen([str(python), str(project/'isolated_worker.py'),
++                                 '--writer', str(output_file)], stdin=subprocess.PIPE, env=analysis_environment())
++        try:
++            while True:
++                meas = write_queue.get()
++                if meas == STOP_SENTINEL:
++                    break
++                with is_writing.get_lock():
++                    is_writing.value = True
++                proc.stdin.write((json.dumps(meas, allow_nan=False) + chr(10)).encode('utf-8'))
++                proc.stdin.flush()
++                with is_writing.get_lock():
++                    is_writing.value = False
++            proc.stdin.close()
++            if proc.wait(timeout=WRITE_TIMEOUT):
++                raise RuntimeError('Isolated measurement compressor failed')
++        finally:
++            if proc.poll() is None:
++                proc.kill()
++                proc.wait(timeout=5)
++
+ 
+     def clear_measurements(self, keep_last: bool = False):
+         self.measurements = [self.measurements[-1]] if keep_last and self.measurements else []
+@@ -100,7 +108,8 @@
+         if self._writer_process is None:
+             self._writer_process = Process(
+                 target=self._writer_loop,
+-                args=(self._temp_file, self._writer_queue, self._is_writing),
++                args=(self._temp_file, self._writer_queue, self._is_writing,
++                      analysis_python(Path(__file__).resolve().parents[2])),
+                 daemon=False,
+             )
+             self._writer_process.start()
+@@ -168,26 +177,35 @@
+                 break
+             eventtime = self._k_reactor.pause(eventtime + 0.05)
+         if not complete:
++            # Stop only the writer relay; closing its pipe lets the compressor finish.
++            self._writer_process.terminate()
++            self._writer_process.join(timeout=5)
+             raise TimeoutError(
+                 'Shake&Tune was unable to finish and close the .stdata writing process before the '
+                 f'timeout of {timeout} seconds. This might be due to a slow, busy or full SD card.'
+             )
+ 
+-        try:
+-            if self._final_file.exists():
+-                self._final_file.unlink()
+-            self._temp_file.rename(self._final_file)
+-        except Exception as e:
+-            ConsoleOutput.print(f'Shake&Tune was unable to create the final data file ({self._final_file}): {e}')
++        self._writer_process.join(timeout=0)
++        if self._writer_process.exitcode != 0:
++            raise RuntimeError("Measurement writer failed; temporary raw data retained")
++        # One atomic replace: never remove an existing recording beforehand.
++        # On failure the previous final file and the new temporary file survive.
++        try:
++            os.replace(self._temp_file, self._final_file)
++        except OSError as err:
++            raise RuntimeError(f'Unable to publish STDATA; raw data retained at {self._temp_file}') from err
+ 
+     # Return all the measurements from memory. Measurements flushed to disk are available via load_from_stdata()
+     def get_measurements(self) -> List[Measurement]:
+         return self.measurements
+ 
+     # Load all the measurements from the .stdata file
+-    def load_from_stdata(self, filename: Path) -> List[Measurement]:
++    def load_from_stdata(self, filename: Path, strict: bool = False) -> List[Measurement]:
++        from zstandard import ZstdDecompressor  # isolated analysis only
+         measurements = []
+         try:
++            if strict:
++                verify_stdata_frames(filename)
+             with open(filename, 'rb') as f:
+                 dctx = ZstdDecompressor()
+                 with dctx.stream_reader(f) as decompressor:
+@@ -195,14 +213,20 @@
+                     for line in text_stream:
+                         if line.strip():
+                             meas = json.loads(line)
++                            if strict:
++                                validate_measurement(meas)
+                             measurements.append(meas)
+             self.measurements = measurements
+         except Exception as e:
++            self.measurements = []
++            if strict:
++                raise ValueError(f'Invalid STDATA file: {filename}: {e}') from e
+             ConsoleOutput.print(f'Warning: unable to load measurements from {filename}: {e}')
+             self.measurements = []
+         return self.measurements
+ 
+     def load_from_csvs(self, klipper_CSVs: List[Path]) -> List[Measurement]:
++        import numpy as np  # isolated analysis only
+         for logname in klipper_CSVs:
+             try:
+                 if logname.suffix != '.csv':
+@@ -226,7 +250,7 @@
+                     if not header:
+                         ConsoleOutput.print(
+                             f"Warning: file {logname} doesn't seem to be a Klipper raw accelerometer data file. "
+-                            f"Expected '#time,accel_x,accel_y,accel_z', but got '{header.strip()}'. "
++                            f"Expected '#time,accel_x,accel_y,accel_z', but got '{header!r}'. "
+                             'This file will be ignored by Shake&Tune!'
+                         )
+                         continue
+@@ -257,11 +281,9 @@
+         return self.measurements
+ 
+     def __del__(self):
+-        try:
+-            if self._temp_file.exists():
+-                self._temp_file.unlink()
+-        except Exception:
+-            pass  # Ignore errors during cleanup
++        # Failed recordings are diagnostic/recovery data, never implicit garbage.
++        # In particular, keep the temporary file if publication or compression failed.
++        pass
+ 
+ 
+ class Accelerometer:
+--- a/shaketune/helpers/common_func.py
++++ b/shaketune/helpers/common_func.py
+@@ -11,7 +11,6 @@
+ import math
+ from pathlib import Path
+ 
+-import numpy as np
+ 
+ # Constant used to define the standard axis direction and names
+ AXIS_CONFIG = [
+@@ -47,6 +46,7 @@
+ 
+ # Compute natural resonant frequency and damping ratio by using the half power bandwidth method with interpolated frequencies
+ def compute_mechanical_parameters(psd, freqs, min_freq=None):
++    import numpy as np  # isolated analysis only
+     max_under_min_freq = False
+ 
+     if min_freq is not None:
+@@ -102,6 +102,7 @@
+ # Then only the peaks found above a threshold are kept to avoid capturing peaks in the low amplitude noise of a signal
+ def detect_peaks(data, indices, detection_threshold, relative_height_threshold=None, window_size=5, vicinity=3):
+     # Smooth the curve using a moving average to avoid catching peaks everywhere in noisy signals
++    import numpy as np  # isolated analysis only
+     kernel = np.ones(window_size) / window_size
+     smoothed_data = np.convolve(data, kernel, mode='valid')
+     mean_pad = [np.mean(data[:window_size])] * (window_size // 2)
+@@ -137,6 +138,7 @@
+ 
+ # The goal is to find zone outside of peaks (flat low energy zones) in a signal
+ def identify_low_energy_zones(power_total, detection_threshold=0.1):
++    import numpy as np  # isolated analysis only
+     valleys = []
+ 
+     # Calculate the a "mean + 1/4" and standard deviation of the entire power_total
+--- a/shaketune/helpers/measurement_data.py
++++ b/shaketune/helpers/measurement_data.py
+@@ -0,0 +1,63 @@
++# Перед расчётами проверяем весь набор; повреждённые записи не пропускаем молча.
++"""Validate complete raw accelerometer records before scientific analysis."""
++import math
++
++def validate_measurement(measurement):
++    if not isinstance(measurement, dict) or not isinstance(measurement.get('name'), str) or not measurement['name']:
++        raise ValueError('Measurement must have a nonempty name')
++    samples = measurement.get('samples')
++    if not isinstance(samples, (list, tuple)) or len(samples) < 2:
++        raise ValueError('Measurement requires at least two samples')
++    last_time = None
++    for row in samples:
++        if not isinstance(row, (list, tuple)) or len(row) != 4:
++            raise ValueError('Expected time, accel_x, accel_y, accel_z')
++        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in row):
++            raise ValueError('Measurement contains non-finite or nonnumeric data')
++        if last_time is not None and row[0] <= last_time:
++            raise ValueError('Measurement timestamps must increase strictly')
++        last_time = row[0]
++    return measurement
++
++def verify_stdata_frames(filename):
++    # stream_reader may accept a truncated frame; require actual end-of-frame.
++    # Old recordings can contain a trailing empty frame, so support concatenation.
++    from zstandard import ZstdDecompressor
++    decoder = ZstdDecompressor().decompressobj()
++    seen = False
++    with open(filename, 'rb') as stream:
++        while True:
++            block = stream.read(65536)
++            if not block:
++                break
++            seen = True
++            while block:
++                if decoder.eof:
++                    decoder = ZstdDecompressor().decompressobj()
++                decoder.decompress(block)
++                block = decoder.unused_data
++    if not seen or not decoder.eof:
++        raise ValueError('Incomplete STDATA compressed frame; raw file preserved')
++
++def load_measurement_files(manager, files):
++    from .accelerometer import MeasurementsManager
++    if not files:
++        raise ValueError('No measurement files provided')
++    combined = []
++    for path in files:
++        source = MeasurementsManager(2)
++        if path.suffix == '.stdata':
++            values = source.load_from_stdata(path, strict=True)
++        elif path.suffix == '.csv':
++            values = source.load_from_csvs([path])
++        else:
++            raise ValueError('Unsupported measurement file: ' + str(path))
++        if not values:
++            raise ValueError('No valid measurements in ' + str(path))
++        for value in values:
++            validate_measurement(value)
++        combined.extend(values)
++    # Commit only after every requested file has passed validation.
++    manager.measurements = combined
++    return combined
++
+--- a/shaketune/isolated_bridge.py
++++ b/shaketune/isolated_bridge.py
+@@ -0,0 +1,119 @@
 +# Изоляция LibreQ1Pro: измерительные команды сохраняют исходную логику.
 +# Вместо загрузки графических библиотек в Klipper передаём JSON отдельному Python.
 +# Таймаут и остановка относятся только к дочернему анализатору, не к Klipper.
@@ -13,6 +331,7 @@
 +import uuid
 +from pathlib import Path
 +from .shaketune_config import ShakeTuneConfig
++from .isolated_runtime import analysis_python, analysis_environment
 +from .helpers.console_output import ConsoleOutput
 +
 +
@@ -74,12 +393,14 @@
 +    def run(self, filenames):
 +        if self._process is not None and self._process.poll() is None:
 +            raise RuntimeError('ShakeTune analysis is already running')
-+        files = [filenames] if isinstance(filenames, Path) else filenames
++        files = [filenames] if isinstance(filenames, (str, Path)) else list(filenames)
 +        files = [Path(f) if Path(f).suffix in ('.csv', '.stdata') else Path(f).with_suffix('.stdata') for f in files]
 +        if not files or not all(f.is_file() for f in files):
 +            raise FileNotFoundError('Missing completed measurements')
 +        if self.graph_creator.output is None:
 +            raise ValueError('Missing output target')
++        project = Path(__file__).resolve().parents[1]
++        python = analysis_python(project)
 +        jobs = self._config.get_results_folder() / '_isolated_jobs'
 +        jobs.mkdir(parents=True, exist_ok=True)
 +        token = time.strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:8]
@@ -90,34 +411,55 @@
 +        with open(self._request, 'x', encoding='utf-8') as f:
 +            os.chmod(self._request, 0o600)
 +            json.dump(payload, f, allow_nan=False)
-+        project = Path(__file__).resolve().parents[1]
-+        python = project / '.venv/bin/python'
-+        if not python.is_file():
-+            raise FileNotFoundError('Isolated Python missing; run offline install.sh')
 +        self._log = open(jobs / (token + '.log'), 'wb')
-+        env = dict(os.environ, PYTHONNOUSERSITE='1', MPLBACKEND='Agg')
-+        env.pop('PYTHONPATH', None)
-+        self._process = subprocess.Popen([str(python), str(project/'isolated_worker.py'), str(self._request)],
-+            cwd=project, env=env, stdout=self._log, stderr=subprocess.STDOUT, start_new_session=True)
++        try:
++            self._process = subprocess.Popen([str(python), str(project/'isolated_worker.py'), str(self._request)],
++                cwd=project, env=analysis_environment(), stdout=self._log, stderr=subprocess.STDOUT, start_new_session=True)
++        except Exception:
++            self._log.close()
++            self._process = None
++            raise
 +
 +    def wait_for_completion(self):
 +        if self._process is None:
 +            return
-+        end = self._reactor.monotonic() + self._timeout
-+        while self._process.poll() is None:
-+            if self._reactor.monotonic() >= end:
++        try:
++            end = self._reactor.monotonic() + self._timeout
++            while self._process.poll() is None:
++                if self._reactor.monotonic() >= end:
++                    raise TimeoutError('Only isolated ShakeTune worker stopped: timeout; Klipper remains running')
++                self._reactor.pause(self._reactor.monotonic() + .05)
++            code = self._process.returncode
++            if code:
++                raise RuntimeError('Isolated ShakeTune failed (exit %d); see %s' % (code, self._request.with_suffix('.log')))
++            ConsoleOutput.print('Isolated ShakeTune analysis completed: ' + str(self.graph_creator.output))
++        finally:
++            if self._process.poll() is None:
 +                self._process.kill()
 +                self._process.wait(timeout=5)
-+                self._log.close()
-+                raise TimeoutError('Only isolated ShakeTune worker stopped: timeout; Klipper remains running')
-+            self._reactor.pause(self._reactor.monotonic() + .05)
-+        code = self._process.returncode
-+        self._log.close()
-+        if code:
-+            raise RuntimeError('Isolated ShakeTune failed (exit %d); see %s' % (code, self._request.with_suffix('.log')))
-+        ConsoleOutput.print('Isolated ShakeTune analysis completed: ' + str(self.graph_creator.output))
---- upstream/shaketune/shaketune.py
-+++ adapted/shaketune/shaketune.py
++            self._log.close()
+--- a/shaketune/isolated_runtime.py
++++ b/shaketune/isolated_runtime.py
+@@ -0,0 +1,17 @@
++# Среда анализатора отделена от Klipper; здесь только стандартная библиотека.
++"""Standard-library helpers shared by the host and writer relay."""
++import os
++from pathlib import Path
++
++def analysis_python(project):
++    project = Path(project)
++    candidate = project / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
++    if not candidate.is_file():
++        raise FileNotFoundError('Isolated Python missing; run offline install.sh')
++    return candidate
++
++def analysis_environment():
++    env = dict(os.environ, PYTHONNOUSERSITE='1', MPLBACKEND='Agg')
++    for key in ('PYTHONPATH', 'PYTHONHOME'):
++        env.pop(key, None)
++    return env
+--- a/shaketune/shaketune.py
++++ b/shaketune/shaketune.py
 @@ -9,6 +9,7 @@
  
  
@@ -153,8 +495,8 @@
          ConsoleOutput.print(f'Shake&Tune version: {ShakeTuneConfig.get_git_version()}')
          gcreator = GraphCreatorFactory.create_graph_creator(graph_type, self._st_config)
          st_process = ShakeTuneProcess(
---- upstream/shaketune/shaketune_config.py
-+++ adapted/shaketune/shaketune_config.py
+--- a/shaketune/shaketune_config.py
++++ b/shaketune/shaketune_config.py
 @@ -58,19 +58,4 @@
  
      @staticmethod
@@ -175,9 +517,9 @@
 -        except Exception as e:
 -            ConsoleOutput.print(f'Warning: unable to retrieve Shake&Tune version number: {e}')
 -            return 'unknown'
-+        return '354ee4b-isolated-libreq1pro'
---- upstream/shaketune/shaketune_process.py
-+++ adapted/shaketune/shaketune_process.py
++        return '354ee4b-isolated-libreq1pro-0.2.0'
+--- a/shaketune/shaketune_process.py
++++ b/shaketune/shaketune_process.py
 @@ -1,140 +1,2 @@
 -# Shake&Tune: 3D printer analysis tools
 -#
@@ -321,123 +663,3 @@
 -        )
 +# LibreQ1Pro: preserve existing imports, but use an external interpreter.
 +from .isolated_bridge import ShakeTuneProcess
---- upstream/shaketune/helpers/accelerometer.py
-+++ adapted/shaketune/helpers/accelerometer.py
-@@ -20,8 +20,6 @@
- from pathlib import Path
- from typing import List, Optional, Tuple, TypedDict
- 
--import numpy as np
--from zstandard import FLUSH_FRAME, ZstdCompressor, ZstdDecompressor
- 
- from ..helpers.console_output import ConsoleOutput
- 
-@@ -64,24 +62,31 @@
- 
-     # Dedicated writer process: opens the output file in binary write mode and wraps it with a Zstandard compressor
-     # stream. It then continuously reads measurement objects from the queue and writes each as a JSON line
--    def _writer_loop(self, output_file: Path, write_queue: Queue, is_writing: Value):
--        try:
--            with open(output_file, 'wb') as f:
--                cctx = ZstdCompressor(level=COMPRESSION_LEVEL)
--                with cctx.stream_writer(f) as compressor:
--                    while True:
--                        meas = write_queue.get()
--                        if meas == STOP_SENTINEL:
--                            break
--                        with is_writing.get_lock():
--                            is_writing.value = True
--                        line = (json.dumps(meas) + '\n').encode('utf-8')
--                        compressor.write(line)
--                        with is_writing.get_lock():
--                            is_writing.value = False
--                    compressor.flush(FLUSH_FRAME)
--        except Exception as e:
--            ConsoleOutput.print(f'Error writing to file {output_file}: {e}')
-+    def _writer_loop(self, output_file, write_queue, is_writing):
-+        # Only stdlib lives in this writer relay; compression runs in .venv.
-+        import subprocess
-+        project = Path(__file__).resolve().parents[2]
-+        proc = subprocess.Popen([str(project/'.venv/bin/python'), str(project/'isolated_worker.py'),
-+                                 '--writer', str(output_file)], stdin=subprocess.PIPE)
-+        try:
-+            while True:
-+                meas = write_queue.get()
-+                if meas == STOP_SENTINEL:
-+                    break
-+                with is_writing.get_lock():
-+                    is_writing.value = True
-+                proc.stdin.write((json.dumps(meas) + chr(10)).encode('utf-8'))
-+                proc.stdin.flush()
-+                with is_writing.get_lock():
-+                    is_writing.value = False
-+            proc.stdin.close()
-+            if proc.wait(timeout=WRITE_TIMEOUT):
-+                raise RuntimeError('Isolated measurement compressor failed')
-+        finally:
-+            if proc.poll() is None:
-+                proc.kill()
-+                proc.wait(timeout=5)
-+
- 
-     def clear_measurements(self, keep_last: bool = False):
-         self.measurements = [self.measurements[-1]] if keep_last and self.measurements else []
-@@ -173,6 +178,8 @@
-                 f'timeout of {timeout} seconds. This might be due to a slow, busy or full SD card.'
-             )
- 
-+        if self._writer_process.exitcode not in (0, None):
-+            raise RuntimeError("Measurement writer failed; temporary raw data retained")
-         try:
-             if self._final_file.exists():
-                 self._final_file.unlink()
-@@ -186,6 +193,7 @@
- 
-     # Load all the measurements from the .stdata file
-     def load_from_stdata(self, filename: Path) -> List[Measurement]:
-+        from zstandard import ZstdDecompressor  # isolated analysis only
-         measurements = []
-         try:
-             with open(filename, 'rb') as f:
-@@ -203,6 +211,7 @@
-         return self.measurements
- 
-     def load_from_csvs(self, klipper_CSVs: List[Path]) -> List[Measurement]:
-+        import numpy as np  # isolated analysis only
-         for logname in klipper_CSVs:
-             try:
-                 if logname.suffix != '.csv':
---- upstream/shaketune/helpers/common_func.py
-+++ adapted/shaketune/helpers/common_func.py
-@@ -11,7 +11,6 @@
- import math
- from pathlib import Path
- 
--import numpy as np
- 
- # Constant used to define the standard axis direction and names
- AXIS_CONFIG = [
-@@ -47,6 +46,7 @@
- 
- # Compute natural resonant frequency and damping ratio by using the half power bandwidth method with interpolated frequencies
- def compute_mechanical_parameters(psd, freqs, min_freq=None):
-+    import numpy as np  # isolated analysis only
-     max_under_min_freq = False
- 
-     if min_freq is not None:
-@@ -102,6 +102,7 @@
- # Then only the peaks found above a threshold are kept to avoid capturing peaks in the low amplitude noise of a signal
- def detect_peaks(data, indices, detection_threshold, relative_height_threshold=None, window_size=5, vicinity=3):
-     # Smooth the curve using a moving average to avoid catching peaks everywhere in noisy signals
-+    import numpy as np  # isolated analysis only
-     kernel = np.ones(window_size) / window_size
-     smoothed_data = np.convolve(data, kernel, mode='valid')
-     mean_pad = [np.mean(data[:window_size])] * (window_size // 2)
-@@ -137,6 +138,7 @@
- 
- # The goal is to find zone outside of peaks (flat low energy zones) in a signal
- def identify_low_energy_zones(power_total, detection_threshold=0.1):
-+    import numpy as np  # isolated analysis only
-     valleys = []
- 
-     # Calculate the a "mean + 1/4" and standard deviation of the entire power_total

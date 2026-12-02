@@ -8,6 +8,8 @@
 
 
 import abc
+import os
+import uuid
 from pathlib import Path
 from typing import Optional, Type
 
@@ -70,7 +72,17 @@ class GraphCreator(abc.ABC):
                 'Output target not defined. Please call define_output_target() before trying to save the figure!'
             )
 
-        fig.savefig(f'{self._output_target.with_suffix(".png")}', dpi=self._config.dpi)
+        # Do not destroy an existing graph or delete raw data on a failed render.
+        output = self._output_target.with_suffix('.png')
+        temporary = output.with_name(output.name + '.' + uuid.uuid4().hex + '.tmp')
+        try:
+            fig.savefig(str(temporary), format='png', dpi=self._config.dpi)
+            with temporary.open('r+b') as stream:
+                os.fsync(stream.fileno())
+            os.replace(temporary, output)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
         if not self._config.keep_raw_data:
             self._output_target.with_suffix('.stdata').unlink(missing_ok=True)
 

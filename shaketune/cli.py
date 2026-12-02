@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .graph_creators.graph_creator_factory import GraphCreatorFactory
 from .helpers.accelerometer import MeasurementsManager
+from .helpers.measurement_data import load_measurement_files
 from .shaketune_config import ShakeTuneConfig
 
 
@@ -158,12 +159,7 @@ def main():
     # Load measurements
     measurements_manager = MeasurementsManager(10)
     args.files = [Path(f) for f in args.files]
-    if args.files[0].suffix == '.csv':
-        measurements_manager.load_from_csvs(args.files)
-    elif args.files[0].suffix == '.stdata':
-        measurements_manager.load_from_stdata(args.files[0])
-    else:
-        raise ValueError('Only .stdata or legacy Klipper raw accelerometer CSV files are supported!')
+    load_measurement_files(measurements_manager, args.files)
 
     # Create graph
     graph_creator.create_graph(measurements_manager)
