@@ -1,0 +1,432 @@
+--- upstream/shaketune/isolated_bridge.py
++++ adapted/shaketune/isolated_bridge.py
+@@ -0,0 +1,112 @@
++# LibreQ1Pro adaptation: stdlib-only bridge to the isolated analysis interpreter.
++# Existing ShakeTune measurement commands and motion algorithms are retained.
++import json
++import os
++import subprocess
++import time
++import uuid
++from pathlib import Path
++from .shaketune_config import ShakeTuneConfig
++from .helpers.console_output import ConsoleOutput
++
++
++def encode(value):
++    if isinstance(value, Path):
++        return {'__path__': str(value)}
++    if hasattr(value, '_asdict'):
++        return {'__testparams__': {k: encode(v) for k, v in value._asdict().items()}}
++    if hasattr(value, '_registers') and hasattr(value, '_config') and hasattr(value, 'name'):
++        return {'__motor__': value.name, 'registers': encode(value._registers), 'config': encode(value._config)}
++    if isinstance(value, dict):
++        return {str(k): encode(v) for k, v in value.items()}
++    if isinstance(value, (tuple, list)):
++        return [encode(v) for v in value]
++    if value is None or isinstance(value, (str, int, float, bool)):
++        return value
++    raise TypeError('Unsupported analysis parameter: ' + type(value).__name__)
++
++
++class GraphProxy:
++    def __init__(self, kind, config):
++        self.kind, self.config = kind, config
++        self.args, self.kwargs, self.output = [], {}, None
++
++    def get_type(self):
++        return self.kind
++
++    def get_folder(self):
++        return self.config.get_results_folder(self.kind)
++
++    def configure(self, *args, **kwargs):
++        self.args, self.kwargs = args, kwargs
++
++    def define_output_target(self, path):
++        path = Path(path)
++        self.output = path.with_suffix('') if path.suffix else path
++
++
++class GraphCreatorFactory:
++    @staticmethod
++    def create_graph_creator(kind, config):
++        return GraphProxy(kind, config)
++
++
++class ShakeTuneProcess:
++    def __init__(self, st_config, reactor, graph_creator, timeout=600):
++        self._config, self._reactor, self.graph_creator = st_config, reactor, graph_creator
++        self._timeout = timeout or 600
++        self._process = None
++        self._log = None
++        self._request = None
++
++    def get_graph_creator(self):
++        return self.graph_creator
++
++    def get_st_config(self):
++        return self._config
++
++    def run(self, filenames):
++        if self._process is not None and self._process.poll() is None:
++            raise RuntimeError('ShakeTune analysis is already running')
++        files = [filenames] if isinstance(filenames, Path) else filenames
++        files = [Path(f) if Path(f).suffix in ('.csv', '.stdata') else Path(f).with_suffix('.stdata') for f in files]
++        if not files or not all(f.is_file() for f in files):
++            raise FileNotFoundError('Missing completed measurements')
++        if self.graph_creator.output is None:
++            raise ValueError('Missing output target')
++        jobs = self._config.get_results_folder() / '_isolated_jobs'
++        jobs.mkdir(parents=True, exist_ok=True)
++        token = time.strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:8]
++        self._request = jobs / (token + '.json')
++        payload = {'kind': self.graph_creator.kind, 'config': encode(vars(self._config)),
++                   'args': encode(self.graph_creator.args), 'kwargs': encode(self.graph_creator.kwargs),
++                   'output': str(self.graph_creator.output), 'files': [str(f) for f in files]}
++        with open(self._request, 'x', encoding='utf-8') as f:
++            os.chmod(self._request, 0o600)
++            json.dump(payload, f, allow_nan=False)
++        project = Path(__file__).resolve().parents[1]
++        python = project / '.venv/bin/python'
++        if not python.is_file():
++            raise FileNotFoundError('Isolated Python missing; run offline install.sh')
++        self._log = open(jobs / (token + '.log'), 'wb')
++        env = dict(os.environ, PYTHONNOUSERSITE='1', MPLBACKEND='Agg')
++        env.pop('PYTHONPATH', None)
++        self._process = subprocess.Popen([str(python), str(project/'isolated_worker.py'), str(self._request)],
++            cwd=project, env=env, stdout=self._log, stderr=subprocess.STDOUT, start_new_session=True)
++
++    def wait_for_completion(self):
++        if self._process is None:
++            return
++        end = self._reactor.monotonic() + self._timeout
++        while self._process.poll() is None:
++            if self._reactor.monotonic() >= end:
++                self._process.kill()
++                self._process.wait(timeout=5)
++                self._log.close()
++                raise TimeoutError('Only isolated ShakeTune worker stopped: timeout; Klipper remains running')
++            self._reactor.pause(self._reactor.monotonic() + .05)
++        code = self._process.returncode
++        self._log.close()
++        if code:
++            raise RuntimeError('Isolated ShakeTune failed (exit %d); see %s' % (code, self._request.with_suffix('.log')))
++        ConsoleOutput.print('Isolated ShakeTune analysis completed: ' + str(self.graph_creator.output))
+--- upstream/shaketune/shaketune.py
++++ adapted/shaketune/shaketune.py
+@@ -20,10 +20,10 @@
+     create_vibrations_profile,
+     excitate_axis_at_freq,
+ )
+-from .graph_creators import GraphCreatorFactory
++from .isolated_bridge import GraphCreatorFactory
+ from .helpers.console_output import ConsoleOutput
+ from .shaketune_config import ShakeTuneConfig
+-from .shaketune_process import ShakeTuneProcess
++from .isolated_bridge import ShakeTuneProcess
+ 
+ DEFAULT_FOLDER = '~/printer_data/config/ShakeTune_results'
+ DEFAULT_NUMBER_OF_RESULTS = 10
+@@ -156,6 +156,13 @@
+     # ------------------------------------------------------------------------------------------
+ 
+     def _cmd_helper(self, gcmd, graph_type: str, cmd_function: Callable) -> None:
++        # Never let an accidental calibration command interrupt a real print.
++        stats = self._printer.lookup_object('print_stats', None)
++        paused = self._printer.lookup_object('pause_resume', None)
++        now = self._printer.get_reactor().monotonic()
++        if ((stats and stats.get_status(now)['state'] in ('printing', 'paused'))
++                or (paused and paused.get_status(now)['is_paused'])):
++            raise gcmd.error('ShakeTune calibration is unavailable during printing or a paused print')
+         ConsoleOutput.print(f'Shake&Tune version: {ShakeTuneConfig.get_git_version()}')
+         gcreator = GraphCreatorFactory.create_graph_creator(graph_type, self._st_config)
+         st_process = ShakeTuneProcess(
+--- upstream/shaketune/shaketune_config.py
++++ adapted/shaketune/shaketune_config.py
+@@ -58,19 +58,4 @@
+ 
+     @staticmethod
+     def get_git_version() -> str:
+-        try:
+-            from git import GitCommandError, Repo
+-
+-            # Get the absolute path of the script, resolving any symlinks
+-            # Then get 1 times to parent dir to be at the git root folder
+-            script_path = Path(__file__).resolve()
+-            repo_path = script_path.parents[1]
+-            repo = Repo(repo_path)
+-            try:
+-                version = repo.git.describe('--tags')
+-            except GitCommandError:
+-                version = repo.head.commit.hexsha[:7]  # If no tag is found, use the simplified commit SHA instead
+-            return version
+-        except Exception as e:
+-            ConsoleOutput.print(f'Warning: unable to retrieve Shake&Tune version number: {e}')
+-            return 'unknown'
++        return '354ee4b-isolated-libreq1pro'
+--- upstream/shaketune/shaketune_process.py
++++ adapted/shaketune/shaketune_process.py
+@@ -1,140 +1,2 @@
+-# Shake&Tune: 3D printer analysis tools
+-#
+-# Copyright (C) 2024 Félix Boisselier <felix@fboisselier.fr> (Frix_x on Discord)
+-# Licensed under the GNU General Public License v3.0 (GPL-3.0)
+-#
+-# File: shaketune_process.py
+-# Description: Implements the ShakeTuneProcess class for managing the execution of
+-#              vibration analysis processes in separate system processes.
+-
+-
+-import os
+-import threading
+-import traceback
+-from multiprocessing import Process
+-from pathlib import Path
+-from typing import List, Optional, Union
+-
+-from .helpers.accelerometer import MeasurementsManager
+-from .helpers.console_output import ConsoleOutput
+-from .shaketune_config import ShakeTuneConfig
+-
+-
+-class ShakeTuneProcess:
+-    def __init__(self, st_config: ShakeTuneConfig, reactor, graph_creator, timeout: Optional[float] = None) -> None:
+-        self._config = st_config
+-        self._reactor = reactor
+-        self.graph_creator = graph_creator
+-        self._timeout = timeout
+-        self._process = None
+-
+-    def get_graph_creator(self):
+-        return self.graph_creator
+-
+-    def get_st_config(self):
+-        return self._config
+-
+-    def run(self, filenames: Union[Path, List[Path]]) -> None:
+-        filelist = []
+-
+-        # Single .stdata or a legacy .csv file
+-        if isinstance(filenames, Path):
+-            if filenames.suffix not in ('.stdata', '.csv'):
+-                filenames = filenames.with_suffix('.stdata')
+-            if not filenames.exists():
+-                raise FileNotFoundError(f'File {filenames} does not exist!')
+-            filelist.append(filenames)
+-
+-        # List of legacy .csv files (still supported to be able to use CSVs when using the CLI mode)
+-        if isinstance(filenames, List):
+-            extensions = {f.suffix for f in filenames}
+-            if len(extensions) > 1:
+-                raise ValueError('Mixed file types are not allowed! Please provide Klipper CSV files only.')
+-            for filename in filenames:
+-                if filename.suffix != '.csv':
+-                    filename = filename.with_suffix('.csv')
+-                if not filename.exists():
+-                    raise FileNotFoundError(f'File {filename} does not exist!')
+-                filelist.append(filename)
+-
+-        # Start the target function in a new process (a thread is known to cause issues with Klipper and CANbus due to the GIL)
+-        self._process = Process(
+-            target=self._shaketune_process_wrapper,
+-            args=(self.graph_creator, filelist, self._timeout),
+-        )
+-        self._process.start()
+-
+-    def wait_for_completion(self) -> None:
+-        if self._process is None:
+-            return  # Nothing to wait for
+-        eventtime = self._reactor.monotonic()
+-        endtime = eventtime + self._timeout
+-        complete = False
+-        while eventtime < endtime:
+-            if not self._process.is_alive():
+-                complete = True
+-                break
+-            eventtime = self._reactor.pause(eventtime + 0.05)
+-        if not complete:
+-            self._handle_timeout()
+-
+-    # This function is a simple wrapper to start the Shake&Tune process. It's needed in order to get the timeout
+-    # as a Timer in a thread INSIDE the Shake&Tune child process to not interfere with the main Klipper process
+-    def _shaketune_process_wrapper(self, graph_creator, filelist: List[Path], timeout) -> None:
+-        if timeout is not None:
+-            # Add 5 seconds to the timeout for safety. The goal is to avoid the Timer to finish before the
+-            # Shake&Tune process is done in case we call the wait_for_completion() function that uses Klipper's reactor.
+-            timeout += 5
+-            timer = threading.Timer(timeout, self._handle_timeout)
+-            timer.start()
+-        try:
+-            self._shaketune_process(graph_creator, filelist)
+-        finally:
+-            if timeout is not None:
+-                timer.cancel()
+-
+-    def _handle_timeout(self) -> None:
+-        ConsoleOutput.print('Timeout: Shake&Tune computation did not finish within the specified timeout!')
+-        os._exit(1)  # Forcefully exit the process
+-
+-    def _shaketune_process(self, graph_creator, filelist: List[Path]) -> None:
+-        # Reducing Shake&Tune process priority by putting the scheduler into batch mode with low priority. This in order to avoid
+-        # slowing down the main Klipper process as this can lead to random "Timer too close" or "Move queue overflow" errors
+-        # when also already running CANbus, neopixels and other consumming stuff in Klipper's main process.
+-        try:
+-            param = os.sched_param(os.sched_get_priority_min(os.SCHED_BATCH))
+-            os.sched_setscheduler(0, os.SCHED_BATCH, param)
+-        except Exception:
+-            ConsoleOutput.print('Warning: failed reducing Shake&Tune process priority, continuing...')
+-
+-        # Load the measurements from the file
+-        m_manager = MeasurementsManager(self._config.chunk_size, self._reactor)
+-        if filelist[0].suffix == '.stdata':
+-            m_manager.load_from_stdata(filelist[0])
+-        else:
+-            m_manager.load_from_csvs(filelist)
+-
+-        # Check if there are any measurements to process
+-        if m_manager.get_measurements() is None or len(m_manager.get_measurements()) == 0:
+-            ConsoleOutput.print('Error: no measurements available to create the graphs!')
+-            return
+-
+-        # Generate the graphs
+-        try:
+-            graph_creator.create_graph(m_manager)
+-        except FileNotFoundError as e:
+-            ConsoleOutput.print(f'FileNotFound error: {e}')
+-            return
+-        except TimeoutError as e:
+-            ConsoleOutput.print(f'Timeout error: {e}')
+-            return
+-        except Exception as e:
+-            ConsoleOutput.print(f'Error while generating the graphs: {e}\n{traceback.print_exc()}')
+-            return
+-
+-        graph_creator.clean_old_files(self._config.keep_n_results)
+-
+-        ConsoleOutput.print(f'{graph_creator.get_type()} graphs created successfully!')
+-        ConsoleOutput.print(
+-            f'Cleaned up the output folder (only the last {self._config.keep_n_results} results were kept)!'
+-        )
++# LibreQ1Pro: preserve existing imports, but use an external interpreter.
++from .isolated_bridge import ShakeTuneProcess
+--- upstream/shaketune/helpers/accelerometer.py
++++ adapted/shaketune/helpers/accelerometer.py
+@@ -20,8 +20,6 @@
+ from pathlib import Path
+ from typing import List, Optional, Tuple, TypedDict
+ 
+-import numpy as np
+-from zstandard import FLUSH_FRAME, ZstdCompressor, ZstdDecompressor
+ 
+ from ..helpers.console_output import ConsoleOutput
+ 
+@@ -64,24 +62,31 @@
+ 
+     # Dedicated writer process: opens the output file in binary write mode and wraps it with a Zstandard compressor
+     # stream. It then continuously reads measurement objects from the queue and writes each as a JSON line
+-    def _writer_loop(self, output_file: Path, write_queue: Queue, is_writing: Value):
+-        try:
+-            with open(output_file, 'wb') as f:
+-                cctx = ZstdCompressor(level=COMPRESSION_LEVEL)
+-                with cctx.stream_writer(f) as compressor:
+-                    while True:
+-                        meas = write_queue.get()
+-                        if meas == STOP_SENTINEL:
+-                            break
+-                        with is_writing.get_lock():
+-                            is_writing.value = True
+-                        line = (json.dumps(meas) + '\n').encode('utf-8')
+-                        compressor.write(line)
+-                        with is_writing.get_lock():
+-                            is_writing.value = False
+-                    compressor.flush(FLUSH_FRAME)
+-        except Exception as e:
+-            ConsoleOutput.print(f'Error writing to file {output_file}: {e}')
++    def _writer_loop(self, output_file, write_queue, is_writing):
++        # Only stdlib lives in this writer relay; compression runs in .venv.
++        import subprocess
++        project = Path(__file__).resolve().parents[2]
++        proc = subprocess.Popen([str(project/'.venv/bin/python'), str(project/'isolated_worker.py'),
++                                 '--writer', str(output_file)], stdin=subprocess.PIPE)
++        try:
++            while True:
++                meas = write_queue.get()
++                if meas == STOP_SENTINEL:
++                    break
++                with is_writing.get_lock():
++                    is_writing.value = True
++                proc.stdin.write((json.dumps(meas) + chr(10)).encode('utf-8'))
++                proc.stdin.flush()
++                with is_writing.get_lock():
++                    is_writing.value = False
++            proc.stdin.close()
++            if proc.wait(timeout=WRITE_TIMEOUT):
++                raise RuntimeError('Isolated measurement compressor failed')
++        finally:
++            if proc.poll() is None:
++                proc.kill()
++                proc.wait(timeout=5)
++
+ 
+     def clear_measurements(self, keep_last: bool = False):
+         self.measurements = [self.measurements[-1]] if keep_last and self.measurements else []
+@@ -173,6 +178,8 @@
+                 f'timeout of {timeout} seconds. This might be due to a slow, busy or full SD card.'
+             )
+ 
++        if self._writer_process.exitcode not in (0, None):
++            raise RuntimeError("Measurement writer failed; temporary raw data retained")
+         try:
+             if self._final_file.exists():
+                 self._final_file.unlink()
+@@ -186,6 +193,7 @@
+ 
+     # Load all the measurements from the .stdata file
+     def load_from_stdata(self, filename: Path) -> List[Measurement]:
++        from zstandard import ZstdDecompressor  # isolated analysis only
+         measurements = []
+         try:
+             with open(filename, 'rb') as f:
+@@ -203,6 +211,7 @@
+         return self.measurements
+ 
+     def load_from_csvs(self, klipper_CSVs: List[Path]) -> List[Measurement]:
++        import numpy as np  # isolated analysis only
+         for logname in klipper_CSVs:
+             try:
+                 if logname.suffix != '.csv':
+--- upstream/shaketune/helpers/common_func.py
++++ adapted/shaketune/helpers/common_func.py
+@@ -11,7 +11,6 @@
+ import math
+ from pathlib import Path
+ 
+-import numpy as np
+ 
+ # Constant used to define the standard axis direction and names
+ AXIS_CONFIG = [
+@@ -47,6 +46,7 @@
+ 
+ # Compute natural resonant frequency and damping ratio by using the half power bandwidth method with interpolated frequencies
+ def compute_mechanical_parameters(psd, freqs, min_freq=None):
++    import numpy as np  # isolated analysis only
+     max_under_min_freq = False
+ 
+     if min_freq is not None:
+@@ -102,6 +102,7 @@
+ # Then only the peaks found above a threshold are kept to avoid capturing peaks in the low amplitude noise of a signal
+ def detect_peaks(data, indices, detection_threshold, relative_height_threshold=None, window_size=5, vicinity=3):
+     # Smooth the curve using a moving average to avoid catching peaks everywhere in noisy signals
++    import numpy as np  # isolated analysis only
+     kernel = np.ones(window_size) / window_size
+     smoothed_data = np.convolve(data, kernel, mode='valid')
+     mean_pad = [np.mean(data[:window_size])] * (window_size // 2)
+@@ -137,6 +138,7 @@
+ 
+ # The goal is to find zone outside of peaks (flat low energy zones) in a signal
+ def identify_low_energy_zones(power_total, detection_threshold=0.1):
++    import numpy as np  # isolated analysis only
+     valleys = []
+ 
+     # Calculate the a "mean + 1/4" and standard deviation of the entire power_total
