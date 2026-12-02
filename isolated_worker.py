@@ -1,3 +1,5 @@
+# Анализ и сжатие запускаются только отдельным интерпретатором проекта.
+# Штатный NumPy и конфиги принтера этот файл не изменяет.
 #!/usr/bin/env python3
 # Runs exclusively in this project's .venv; never imported by Klipper.
 import json

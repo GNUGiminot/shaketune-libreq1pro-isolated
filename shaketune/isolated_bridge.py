@@ -1,3 +1,6 @@
+# Изоляция LibreQ1Pro: измерительные команды сохраняют исходную логику.
+# Вместо загрузки графических библиотек в Klipper передаём JSON отдельному Python.
+# Таймаут и остановка относятся только к дочернему анализатору, не к Klipper.
 # LibreQ1Pro adaptation: stdlib-only bridge to the isolated analysis interpreter.
 # Existing ShakeTune measurement commands and motion algorithms are retained.
 import json
