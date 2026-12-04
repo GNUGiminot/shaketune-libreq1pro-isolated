@@ -1,3 +1,21 @@
+# shaketune-libreq1pro-isolated
+
+[English](README.en.md) · Русский
+
+ShakeTune v6.0.0 для LibreQ1Pro с отдельной средой анализа.
+
+![Реальный замер Q1 Pro](docs/images/vibrations.png)
+
+## Установка из GitHub
+
+```bash
+git clone https://github.com/GNUGiminot/shaketune-libreq1pro-isolated.git
+cd shaketune-libreq1pro-isolated
+bash install.sh
+```
+
+Добавлять include следует выше блока SAVE_CONFIG в простое принтера. После изменения Python-кода перезапустить процесс Klipper.
+
 # ShakeTune для LibreQ1Pro: изолированный анализ
 
 Локальная ревизия **0.3.0** на основе ShakeTune v6.0.0. На принтере рабочая установка обновляется отдельно.
