@@ -7,9 +7,9 @@ root=Path(__file__).resolve().parent
 verify(root)
 version='ShakeTune-LibreQ1-0.3.0'
 files=[]
-for folder in ['shaketune','tests','fixtures','offline']:
+for folder in ['shaketune','tests','fixtures','offline','docs']:
     files.extend(p for p in (root/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
-files.extend(root/name for name in ['README.md','STRUCTURE.md','CHANGELOG.md','LICENSE','requirements-frozen.txt','install.sh','activate.sh','start.sh','stop.sh','isolated_worker.py','verify_offline.py','prepare_validation.py','build_offline.py','shaketune-isolated.cfg','upstream-version.json','upstream.tar.gz','isolation.patch'])
+files.extend(root/name for name in ['README.md','README.en.md','STRUCTURE.md','CHANGELOG.md','LICENSE','requirements-frozen.txt','install.sh','activate.sh','start.sh','stop.sh','isolated_worker.py','verify_offline.py','prepare_validation.py','build_offline.py','shaketune-isolated.cfg','upstream-version.json','upstream.tar.gz','isolation.patch'])
 files=sorted(set(files),key=lambda p:p.relative_to(root).as_posix())
 manifest=''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.relative_to(root).as_posix()+'\n' for p in files).encode()
 out=root/'artifacts'/ (version+'-offline.tar.gz');out.parent.mkdir(exist_ok=True)
