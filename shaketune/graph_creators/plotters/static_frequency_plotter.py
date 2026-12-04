@@ -99,7 +99,7 @@ class StaticFrequencyPlotter(PlotterStrategy):
 
     def _plot_cumulative_energy(self, ax, data: Dict[str, Any]) -> None:
         """Plot cumulative energy"""
-        cumulative_energy = np.trapz(data['pdata'], data['t'], axis=0)
+        cumulative_energy = np.trapezoid(data['pdata'], data['t'], axis=0)
         ax.plot(cumulative_energy, data['bins'], color=PlottingConstants.KLIPPAIN_COLORS['orange'])
         ax.set_ylim([data['bins'][0], data['bins'][-1]])
 

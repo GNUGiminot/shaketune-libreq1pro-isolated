@@ -5,7 +5,7 @@ from pathlib import Path
 from verify_offline import verify
 root=Path(__file__).resolve().parent
 verify(root)
-version='ShakeTune-LibreQ1-0.2.0'
+version='ShakeTune-LibreQ1-0.3.0'
 files=[]
 for folder in ['shaketune','tests','fixtures','offline']:
     files.extend(p for p in (root/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
