@@ -18,3 +18,5 @@
 - prepare_validation.py, offline/bootstrap/ — подготовка Linux-среды тестирования без сети/ensurepip.
 - tests/test_reliability.py, tests/test_vibrations_worker.py — ошибки записи, таймауты и синтетический профиль CoreXY.
 - artifacts/offline-*-tests.txt — фактические протоколы; офлайн-архив 0.2.0 и его SHA256.
+
+- `README.en.md`, `docs/images/` — публичные инструкции и реальные изображения для GitHub.
